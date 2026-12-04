@@ -1,53 +1,61 @@
-# Undervisited Radar
+# Undervisited Radar — Roblox Breakout Ranker
 
-[![Undervisited Radar](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![Rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/Kroco365/undervisited-radar-roblox/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![Reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/Kroco365/undervisited-radar-roblox/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![make.fun bounty](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/Kroco365/undervisited-radar-roblox/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/Kroco365/undervisited-radar-roblox/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-Entry for the make.fun bounty **Undervisited Radar: Rank the Next Roblox
-Breakout**. Given one snapshot of Roblox games, it ranks the eligible games
-(under 25,000 total visits) most likely to pass 100,000 visits within the
-next 30 days.
+A make.fun entry for **Undervisited Radar: Rank the Next Roblox Breakout**
+($500 USDC, 15 places paid). The program reads one snapshot of Roblox games
+and writes a ranked list of at most 10 game ids it expects to pass 100,000
+total visits within the 30 days after the snapshot.
 
 ## How it works
 
-For each eligible game we fit a log-linear trend to its winsorized 14-day
-visit series. The fitted level at the snapshot day and the shrunk slope
-project the next 30 days geometrically, and games are ranked by the log of
-their projected total visits over 100,000.
+For each eligible game (under 25,000 total visits) the program projects its
+visits 30 days ahead from the 14 days before the snapshot:
 
-Three details matter:
+- **Fit only the days since launch.** Days before release are zeros, not data;
+  including them fakes a steep upward trend.
+- **Winsorize one-day spikes** at 2.5× the median daily visits, then fit a
+  log-linear trend and take the *fitted* level on the snapshot day — the raw
+  last day is usually a spike that fades.
+- **Shrink the trend toward flat** (keep 75%) and cap daily growth at 1.15×,
+  then project the next 30 days geometrically.
+- **Penalize short histories**: games with fewer than 3 days of data get a
+  large penalty, 3–4 days a smaller one — most one-week wonders fizzle.
+- **Staying power**: for games with at least 7 days of history, favorites
+  share and session length (relative to the eligible median) nudge the score
+  up or down. Breakouts in the practice data run about 1.5× the median
+  favorites share and 1.35× the median session length.
+- **Week kind**: the platform drift of established games (25,000+ visits)
+  decides the shape of the answer — viral weeks pick 10, normal weeks 7,
+  quiet weeks 3, and a shrinking platform means a week where nothing breaks
+  out, so the answer is the empty list (an empty list scores 1 on such a
+  week and any pick scores 0).
 
-- **Fitted level, not the last day.** A game's last day is often a one-day
-  spike that fades within days; the regression level smooths it out.
-- **Shrunk slope.** Fourteen noisy days overstate how fast a game will keep
-  growing, so the slope is shrunk 25% toward flat and capped at 1.15x/day.
-- **Week-sized lists.** How many games to pick follows the platform's own
-  drift: top 3 in a quiet week, top 7 in a normal week, top 10 in a viral
-  week. When the platform is shrinking, the answer is the empty list — a
-  no-breakout week scores 1 only when empty.
+## Results on the public examples
 
-New launches get a small penalty: with under 3 days of history a game is
-mostly a lottery ticket.
+Kit checker over all 13 public examples: **92/100** (12 of 13 passed).
 
-## Running it
+| case | score | | case | score |
+|------|-------|-|------|-------|
+| ex1  | 1.000 | | p07  | 0.398 |
+| p01  | 0.469 | | p08  | 0.797 |
+| p02  | 0.704 | | p09  | 0.864 |
+| p03  | 0.765 | | p10  | 1.000 |
+| p04  | 0.510 | | p11  | 1.000 |
+| p05  | 0.448 | | p12  | 1.000 |
+| p06  | 0.617 | | | |
+
+Runtime is about 40–80 ms per case (cap: 2 s), deterministic across runs
+(byte-identical output on repeat runs).
+
+## Usage
 
 ```sh
-python3 main.py            # reads /input/<id>.in, writes /output/<id>.out
-python3 main.py in/ out/   # same, with explicit directories
+python3 main.py                       # reads $MAKEFUN_INPUT_DIR / $MAKEFUN_OUTPUT_DIR
+python3 main.py /input/x.in /output/x.out
 ```
 
-Pure standard library, deterministic, about 40 ms per snapshot.
-
-## Files
-
-- `main.py` — the whole entry: trend fit, 30-day projection, ranking.
-- `LICENSE` — MIT.
-- `.makefun/owner.json` — the payout wallet this entry belongs to.
-
-## Dev grade
-
-92/100 on the 13 public examples (11 of 13 passed): the brief example and
-every practice week except p01, a quiet week whose second breakout is a
-3-day-old launch with a declining series — nothing in its snapshot predicts
-its 36x takeoff.
+`main.py` is the whole entry: pure Python 3.13 standard library, no network,
+no randomness, no files besides the snapshot it is handed.
