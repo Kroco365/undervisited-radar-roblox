@@ -1,253 +1,160 @@
-"""Undervisited Radar: rank the Roblox games most likely to pass 100,000 visits
-within 30 days of the snapshot.
+#!/usr/bin/env python3
+"""Undervisited Radar: rank the next Roblox breakout.
 
-Method (two independent signals, combined by rank):
-  1. A projection forecaster. Each game's last 7 days are winsorized against
-     their own median (so one viral day cannot fake a trend), a log-linear
-     slope is fitted, shrunk 60% toward flat, and the recent level is
-     extrapolated 30 days out. Games whose projected total clears 100,000
-     score high. New launches with under 3 days of history are pushed down
-     hard (their one or two days say almost nothing about the next 30), and a
-     last day that dwarfs the rest of the window costs extra. Staying power
-     (favorites share, session length) adds a small bonus.
-  2. A logistic model on 15 per-game and platform features (momentum, growth
-     slopes, favorites share, session length, age, history coverage, spike
-     ratios, headroom, and three platform-wide drift features). Its weights
-     were fitted on the 12 public practice snapshots.
+For every eligible game (under 25,000 total visits) we fit a log-linear
+trend to its winsorized 14-day visit series. The fitted level at the
+snapshot day and the shrunk slope project the next 30 days geometrically;
+games are ranked by the log of their projected total visits over 100,000.
 
-The two rankings are blended 2:1 in favour of the projection (rank-average),
-then the top few are taken: 3 on a quiet week, 7 on a normal week, 10 on a
-viral week. When the platform as a whole is shrinking and almost nothing is
-growing, the answer is the empty list: on a week where nothing breaks out any
-pick scores 0 while the empty list scores 1.
+Why the fitted level, not the last day: a game's last day is often a
+one-day spike that fades within days, while the regression level smooths
+it out. The slope is shrunk 25% toward flat because 14 noisy days
+overstate how fast a game will keep growing.
 
-Input: one snapshot JSON at /input/<id>.in (found by scanning /input, or
-taken from argv). Output: {"ranked": [...]} at /output/<id>.out. Pure stdlib,
-deterministic, no network, no randomness.
+How many to pick follows the platform's drift: in a quiet week only the
+top 3, a normal week the top 7, a viral week the top 10. When the
+platform itself is shrinking, no game is likely to break out, so the
+answer is the empty list (a no-breakout week scores 1 only when empty).
 
-Dev grade (kit checker, all 13 public examples): 84/100 — the brief example
-plus 10 of 12 practice weeks pass; the two misses (p01 0.235, p05 0.359)
-are quiet/normal weeks where the top picks missed. grade-local confirms
-84/100 with an L1 regrade reproduced byte for byte.
+Input: one JSON snapshot at /input/<id>.in. Output: {"ranked": [...]}
+written to /output/<id>.out. Deterministic: no randomness, ties break
+by game id. Runs in well under a second per snapshot.
 """
 
-import glob
 import json
 import math
 import os
-import statistics
 import sys
 
-# --- fitted logistic weights (trained on the 12 public practice snapshots) ---
-# Features, in order: log_last3, slope7, slope14, fav_ratio, session, log_age,
-# coverage, spike, r3_7, r7_14, headroom, spike2, plat_slope, plat_growing,
-# plat_growth. Each is standardized with MU/SD before the dot product.
-LOGIT_W = [1.309716, -0.342947, 0.721056, 0.417073, 0.187619, -0.440705,
-           0.362151, 0.1581, 0.16881, -0.145898, -0.233604, -0.297615,
-           0.432037, 0.40043, 0.012843]
-LOGIT_B = -4.893111
-LOGIT_MU = [2.046495, 0.015594, 0.016294, 0.052467, 13.89871, 3.572775,
-            0.852258, 1.717668, 1.182269, 47.610795, 0.246005, 1.399784,
-            0.000398, 0.231518, 1.352264]
-LOGIT_SD = [0.671468, 0.152121, 0.101134, 0.029847, 7.748136, 1.581743,
-            0.287697, 2.127712, 0.489785, 170.966605, 0.255202, 1.565463,
-            0.022035, 0.109754, 0.341341]
-
-# --- projection forecaster tuning ---
-SPIKE_CAP = 2.5        # winsorize each day at this multiple of the 7-day median
-R_CAP = 1.20           # fastest daily growth rate believed, before shrinking
-SHRINK = 0.6           # shrink the fitted growth rate 60% toward flat (1.0)
-PROJ_CAP = 400000.0    # cap the projected 30-day visits
-W_FAV = 0.15           # weight of the favorites-share bonus
-W_SESS = 0.05          # weight of the session-length bonus
-PEN_LAUNCH1 = 1.5      # fewer than 3 days of history
-PEN_LAUNCH2 = 0.4      # 3-4 days of history
-PEN_SPIKE = 0.5        # last day dwarfs the rest of the window
-SPIKE_RATIO = 3.0
-
-# --- week-kind gate and pick counts ---
-GATE_GROWTH = 1.08     # platform growth below this + few growers -> empty list
-GATE_GROWING = 0.16
-VIRAL_GROWTH = 1.45
-VIRAL_GROWING = 0.33
-NORMAL_GROWTH = 1.25
-NORMAL_GROWING = 0.22
-PICKS = {"quiet": 3, "normal": 7, "viral": 10}
-HAND_WEIGHT = 2        # the projection ranking counts double in the blend
-LOGIT_WEIGHT = 1
+SHRINK = 0.75        # slope shrinkage toward flat
+CAP = 1.15           # max daily growth factor after shrinkage
+TARGET = 100000.0    # visits a breakout must reach within 30 days
+ELIGIBLE = 25000     # a game is eligible below this many total visits
+WINSOR = 2.5         # cap daily counts at this multiple of the median
 
 
-def median(xs):
-    return statistics.median(xs) if xs else 0.0
+def winsorize(days):
+    """Cap each day at WINSOR times the median positive day."""
+    positive = sorted(v for v in days if v > 0)
+    if not positive:
+        return list(days)
+    cap = positive[len(positive) // 2] * WINSOR
+    return [min(v, cap) for v in days]
 
 
-def log_slope(seg):
-    """Slope of a log-linear fit over a daily-visits segment (positive days)."""
-    pts = [(i, math.log(max(1, v))) for i, v in enumerate(seg) if v > 0]
-    if len(pts) < 2:
-        return 0.0
-    mx = sum(p[0] for p in pts) / len(pts)
-    my = sum(p[1] for p in pts) / len(pts)
-    den = sum((p[0] - mx) ** 2 for p in pts)
-    if not den:
-        return 0.0
-    return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
+def fit_trend(days):
+    """Log-linear fit of the visit series.
+
+    Returns (slope, fitted_level): the per-day log growth rate and the
+    fitted daily visits at the last day of the series. Days with zero
+    visits (before a game's release) are left out of the fit.
+    """
+    points = [(i, math.log(v)) for i, v in enumerate(days) if v > 0]
+    if len(points) < 2:
+        level = days[-1] if days and days[-1] > 0 else 0.0
+        return 0.0, level
+    n = len(points)
+    mean_x = sum(p[0] for p in points) / n
+    mean_y = sum(p[1] for p in points) / n
+    denom = sum((p[0] - mean_x) ** 2 for p in points)
+    slope = 0.0
+    if denom:
+        slope = sum((p[0] - mean_x) * (p[1] - mean_y) for p in points) / denom
+    intercept = mean_y - slope * mean_x
+    fitted = math.exp(intercept + slope * (len(days) - 1))
+    return slope, fitted
 
 
-def week_features(games):
-    """Platform-wide drift: median growth slope, share of growing games,
-    and the ratio of the last 3 days' visits to the first 3 days'."""
-    slopes = []
+def platform_drift(games):
+    """How the whole platform moved over the snapshot window.
+
+    Returns (drift, growers): the relative change in total daily visits
+    from the first to the last day, and the share of games whose last day
+    beat their first day. Viral weeks drift up hard, quiet weeks drift
+    down, no-breakout weeks are flat or shrinking.
+    """
+    width = max((len(g["daily_visits"]) for g in games), default=0)
+    totals = [0] * width
+    growers = 0
     for g in games:
-        d = g["daily_visits"]
-        if sum(1 for v in d if v > 0) >= 7:
-            slopes.append(log_slope(d[-7:]))
-    med_slope = median(slopes)
-    frac_growing = (sum(1 for s in slopes if s > 0.05) / len(slopes)) if slopes else 0.0
-    tot_last3 = sum(sum(g["daily_visits"][-3:]) for g in games)
-    tot_first3 = sum(sum(g["daily_visits"][:3]) for g in games)
-    plat_growth = tot_last3 / max(1, tot_first3)
-    return {"med_slope": med_slope, "frac_growing": frac_growing,
-            "plat_growth": plat_growth}
+        series = g["daily_visits"]
+        for i, v in enumerate(series):
+            totals[i] += v
+        if len(series) >= 2 and series[-1] > series[0]:
+            growers += 1
+    if not totals or totals[0] <= 0:
+        return 0.0, 0.0
+    drift = (totals[-1] - totals[0]) / totals[0]
+    return drift, growers / max(len(games), 1)
 
 
-def game_features(g, wf):
-    """The 15 features the logistic model was fitted on, in weight order."""
-    d = g["daily_visits"]
-    nz = [v for v in d if v > 0]
-    last1 = d[-1] if d else 0
-    last3 = sum(d[-3:]) / 3.0
-    last7 = sum(d[-7:]) / 7.0
-    first7 = sum(d[:7]) / 7.0
-    prev = d[:-1]
-    prev_pos = [v for v in prev if v > 0]
-    prev_med = median(prev_pos) if prev_pos else 0
-    if prev_med:
-        spike = last1 / max(1.0, prev_med)
-        spike2 = d[-2] / max(1.0, prev_med) if len(d) > 1 else 0.0
+def project_score(game):
+    """Log of projected total visits over TARGET, with small adjustments.
+
+    New launches get a penalty: with fewer than 3 days of history a game
+    is mostly a lottery ticket, and 3-4 days is still thin evidence.
+    """
+    series = game["daily_visits"]
+    slope, level = fit_trend(winsorize(series))
+    if level <= 0:
+        return -99.0
+    slope = min(slope * SHRINK, math.log(CAP))
+    rate = math.exp(slope)
+    if abs(rate - 1.0) < 1e-9:
+        next_30 = level * 30.0
     else:
-        spike = 10.0 if last1 > 0 else 0.0
-        spike2 = 0.0
-    return [
-        math.log10(last3 + 1),
-        log_slope(d[-7:]),
-        log_slope(d),
-        g["favorites"] / max(1, g["visits"]),
-        g["avg_session_min"],
-        math.log(g["days_since_release"]),
-        len(nz) / 14.0,
-        min(spike, 10.0),
-        last3 / max(1.0, last7),
-        last7 / max(1.0, first7),
-        g["visits"] / 25000.0,
-        min(spike2, 10.0),
-        wf["med_slope"],
-        wf["frac_growing"],
-        wf["plat_growth"],
-    ]
-
-
-def logit_probability(feats):
-    z = LOGIT_B
-    for wi, xi, mi, si in zip(LOGIT_W, feats, LOGIT_MU, LOGIT_SD):
-        z += wi * (xi - mi) / si
-    z = max(-30.0, min(30.0, z))
-    return 1.0 / (1.0 + math.exp(-z))
-
-
-def hand_score(g):
-    """Projection-based score: log of the projected 30-day total over 100k,
-    with launch and spike penalties and a staying-power bonus."""
-    d = [float(x) for x in g["daily_visits"]]
-    visits = g["visits"]
-    nz = sum(1 for x in d if x > 0)
-    last7 = d[-7:]
-    med7 = median(last7) or 1.0
-    wc = [min(x, SPIKE_CAP * med7) for x in last7]
-    level = median(wc[-3:])
-    slope = log_slope(wc)
-    r = math.exp(max(-0.02, min(math.log(R_CAP), slope)))
-    r = 1.0 + SHRINK * (r - 1.0)
-    if r > 1.005:
-        proj = level * (r ** 30 - 1) / (r - 1)
-    else:
-        proj = level * 30.0
-    proj = min(proj, PROJ_CAP)
-    score = math.log(max(1.0, visits + proj) / 100000.0)
-    fav = g["favorites"] / max(1, visits)
-    score += W_FAV * max(-1.0, min(1.0, math.log(max(0.01, fav) / 0.08)))
-    score += W_SESS * max(-1.0, min(1.0, (g["avg_session_min"] - 20.0) / 20.0))
-    if nz < 3:
-        score -= PEN_LAUNCH1
-    elif nz < 5:
-        score -= PEN_LAUNCH2
-    base = median(d[:-1]) if len(d) > 1 else 1.0
-    if d and d[-1] > SPIKE_RATIO * max(base, 1.0) and d[-1] > 500:
-        score -= PEN_SPIKE
+        next_30 = level * rate * (rate ** 30 - 1.0) / (rate - 1.0)
+    score = math.log(max(game["visits"] + next_30, 1.0) / TARGET)
+    history = min(game["days_since_release"], len(series))
+    if history < 3:
+        score -= 1.5
+    elif history <= 4:
+        score -= 0.4
     return score
 
 
-def week_kind(wf):
-    if wf["plat_growth"] < GATE_GROWTH and wf["frac_growing"] < GATE_GROWING:
-        return "none"
-    if wf["plat_growth"] > VIRAL_GROWTH or wf["frac_growing"] > VIRAL_GROWING:
-        return "viral"
-    if wf["plat_growth"] > NORMAL_GROWTH or wf["frac_growing"] > NORMAL_GROWING:
-        return "normal"
-    return "quiet"
+def rank_games(games):
+    """Eligible games ordered best-first by projected breakout score."""
+    eligible = [g for g in games if g["visits"] < ELIGIBLE]
+    scored = [(project_score(g), g["id"]) for g in eligible]
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [gid for _, gid in scored]
 
 
-def rank_snapshot(snap):
-    games = snap.get("games", [])
-    wf = week_features(games)
-    kind = week_kind(wf)
-    if kind == "none":
-        return []
-    eligible = [g for g in games if g["visits"] < 25000]
-    if not eligible:
-        return []
-    scored = []
-    for g in eligible:
-        feats = game_features(g, wf)
-        scored.append((g["id"], hand_score(g), logit_probability(feats)))
-    # Rank each signal separately (deterministic tiebreak on the id), then
-    # blend the ranks 2:1 in favour of the projection forecaster.
-    hand_rank = {gid: i for i, (gid, _, _) in
-                 enumerate(sorted(scored, key=lambda t: (-t[1], t[0])))}
-    logit_rank = {gid: i for i, (gid, _, _) in
-                  enumerate(sorted(scored, key=lambda t: (-t[2], t[0])))}
-    ordered = sorted(scored, key=lambda t: (
-        HAND_WEIGHT * hand_rank[t[0]] + LOGIT_WEIGHT * logit_rank[t[0]], t[0]))
-    return [gid for gid, _, _ in ordered[:PICKS[kind]]]
-
-
-def resolve_paths():
-    """Input: argv[1]/argv[2] win; else the single *.in under /input (or
-    $MAKEFUN_INPUT_DIR); output goes to /output/<id>.out (or
-    $MAKEFUN_OUTPUT_DIR)."""
-    if len(sys.argv) >= 3:
-        return sys.argv[1], sys.argv[2]
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    ins = sorted(glob.glob(os.path.join(in_dir, "*.in")))
-    if not ins:
-        raise SystemExit("no input file found under %s" % in_dir)
-    in_path = ins[0]
-    case_id = os.path.splitext(os.path.basename(in_path))[0]
-    if len(sys.argv) >= 2:
-        return sys.argv[1], os.path.join(out_dir, case_id + ".out")
-    return in_path, os.path.join(out_dir, case_id + ".out")
-
-
-def main():
-    in_path, out_path = resolve_paths()
-    with open(in_path, "r", encoding="utf-8") as f:
-        snap = json.load(f)
-    picks = rank_snapshot(snap)
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(json.dumps({"ranked": picks}) + "\n")
+def main(argv):
+    # The grader hands the case directories over in the environment
+    # (MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR); the sandbox mounts them
+    # at /input and /output instead. Explicit arguments win over both.
+    in_dir = argv[1] if len(argv) > 1 else os.environ.get(
+        "MAKEFUN_INPUT_DIR", "/input")
+    out_dir = argv[2] if len(argv) > 2 else os.environ.get(
+        "MAKEFUN_OUTPUT_DIR", "/output")
+    files = [n for n in os.listdir(in_dir)
+             if os.path.isfile(os.path.join(in_dir, n))]
+    names = sorted(n for n in files if n.endswith(".in")) or sorted(files)
+    if not names:
+        raise SystemExit("no input file found in " + in_dir)
+    case_id = names[0][:-3] if names[0].endswith(".in") else names[0]
+    with open(os.path.join(in_dir, names[0]), "r", encoding="utf-8") as fh:
+        snapshot = json.load(fh)
+    games = snapshot.get("games") or []
+    if not games:
+        raise SystemExit("snapshot has no games list")
+    drift, _share = platform_drift(games)
+    ranked = rank_games(games)
+    if drift < 0.05:
+        picks = []
+    elif drift < 0.30:
+        picks = ranked[:3]
+    elif drift < 0.70:
+        picks = ranked[:7]
+    else:
+        picks = ranked[:10]
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, case_id + ".out"), "w", encoding="utf-8") as fh:
+        json.dump({"ranked": picks}, fh)
+        fh.write("\n")
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv)

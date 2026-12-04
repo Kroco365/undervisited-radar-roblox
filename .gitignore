@@ -1,6 +1,12 @@
+# Python
 __pycache__/
-*.pyc
-*.pyo
-.DS_Store
-# local test outputs from running main.py against the practice snapshots
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Local run artefacts
+input/
+output/
 *.out
