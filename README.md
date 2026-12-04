@@ -67,4 +67,5 @@ Checked locally with the kit's own checker on all 13 public examples:
 **Total: 84 / 100 dev points** (10 of 12 practice weeks pass at the 0.4 bar,
 plus the brief example). The blend was validated leave-one-snapshot-out at
 80/96 on the practice weeks, so the ranking generalizes rather than
-memorizing the practice set.
+memorizing the practice set. Official `grade-local` (process driver) agrees:
+84/100, 11 of 13 tests passed, L1 regrade reproduced byte for byte.

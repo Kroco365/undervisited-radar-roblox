@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+# local test outputs from running main.py against the practice snapshots
+*.out
